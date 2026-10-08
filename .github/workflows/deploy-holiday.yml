@@ -1,0 +1,71 @@
+name: Deploy holiday file to Zeus
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - Chinese_special_holiday.txt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeus-holiday-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate holiday dates
+        run: |
+          python3 - <<'PY'
+          from datetime import date
+          from pathlib import Path
+          import re
+
+          dates = []
+          for line_number, line in enumerate(Path("Chinese_special_holiday.txt").read_text(encoding="utf-8-sig").splitlines(), 1):
+              if not line:
+                  continue
+              if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", line):
+                  raise SystemExit(f"invalid holiday date on line {line_number}")
+              date.fromisoformat(line)
+              dates.append(line)
+
+          if not dates:
+              raise SystemExit("holiday file is empty")
+          if len(dates) != len(set(dates)):
+              raise SystemExit("holiday file contains duplicate dates")
+          print(f"validated {len(dates)} unique holiday dates")
+          PY
+
+      - name: Deploy to Zeus
+        env:
+          ZEUS_HOST: ${{ vars.ZEUS_HOST }}
+          ZEUS_DEPLOY_USER: ${{ vars.ZEUS_DEPLOY_USER }}
+          ZEUS_KNOWN_HOSTS: ${{ vars.ZEUS_KNOWN_HOSTS }}
+          ZEUS_SSH_PRIVATE_KEY: ${{ secrets.ZEUS_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 0700 -d "$HOME/.ssh"
+          trap 'rm -f "$HOME/.ssh/zeus_holiday" "$HOME/.ssh/known_hosts"' EXIT
+          printf '%s\n' "$ZEUS_SSH_PRIVATE_KEY" > "$HOME/.ssh/zeus_holiday"
+          printf '%s\n' "$ZEUS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 0600 "$HOME/.ssh/zeus_holiday" "$HOME/.ssh/known_hosts"
+          ssh -T \
+            -i "$HOME/.ssh/zeus_holiday" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=10 \
+            "$ZEUS_DEPLOY_USER@$ZEUS_HOST" pvt-update-holiday \
+            < Chinese_special_holiday.txt
