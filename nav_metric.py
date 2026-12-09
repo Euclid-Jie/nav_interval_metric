@@ -2,12 +2,23 @@ import numpy as np
 import pandas as pd
 from typing import Literal, NamedTuple, Optional
 from numpy.typing import NDArray
-from pathlib import Path
 
 try:
-    from .utils import generate_trading_date, curve_analysis, drawdown_stats
+    from .utils import (
+        CalendarCoverage,
+        curve_analysis,
+        drawdown_stats,
+        generate_trading_date,
+        get_calendar_coverage,
+    )
 except ImportError:
-    from utils import generate_trading_date, curve_analysis, drawdown_stats  # type: ignore
+    from utils import (  # type: ignore
+        CalendarCoverage,
+        curve_analysis,
+        drawdown_stats,
+        generate_trading_date,
+        get_calendar_coverage,
+    )
 import warnings
 
 
@@ -23,9 +34,26 @@ class IntervalReturnETC(NamedTuple):
     interval_MDD: float = np.nan
     interval_sharpe: float = np.nan
     interval_karma: float = np.nan
+    #: 指标对应的净值截止日; 由 NavMetric 填充, 便于下游在不看上下文时也知道 as_of
+    as_of: Optional[np.datetime64] = None
 
     def __repr__(self):
         return f"[IntervalReturn] {self.name}({self.start_date} - {self.end_date}) , Rtn = {self.interval_return:.2%}, MDD = {self.interval_MDD:.2%}, Sharpe = {self.interval_sharpe:.2f}, Karma = {self.interval_karma:.2f}"
+
+    def as_dict(self) -> dict[str, object]:
+        """铺平成 dict, 日期转字符串, 带上 ``as_of`` 以便直接落库/吐 JSON."""
+        return {
+            "name": self.name,
+            "start_date": str(self.start_date),
+            "end_date": str(self.end_date),
+            "as_of": None if self.as_of is None else str(self.as_of),
+            "interval_return": self.interval_return,
+            "interval_annual_return": self.interval_annual_return,
+            "interval_annual_vol": self.interval_annual_vol,
+            "interval_MDD": self.interval_MDD,
+            "interval_sharpe": self.interval_sharpe,
+            "interval_karma": self.interval_karma,
+        }
 
     def update(
         self,
@@ -75,6 +103,7 @@ class NavMetric:
         self.date = date
         self.freq = freq
         self.ffillna = ffillna
+        self.trading_calendar_coverage: CalendarCoverage = get_calendar_coverage()
 
         self.trade_date, self.weekly_trade_date = generate_trading_date(
             self.date[0] - np.timedelta64(10, "D"),
@@ -83,9 +112,13 @@ class NavMetric:
         self.format_nav()
         self._date_index = {d: i for i, d in enumerate(self.date)}
         self.base_metric_dict = curve_analysis(self.nav, self.date)
+        #: 净值序列的截止日, 即本对象所有指标共用的 as_of
+        self.as_of = self.end_date
+        #: 交易日历的核对边界 (verified=None 表示该日历从未与真实行情核对过)
+        self.calendar_verified = self.trading_calendar_coverage.verified
 
     def __repr__(self):
-        return f"Nav_metric(name={self.name}, freq={self.freq} begin_date={self.begin_date.astype('M8[D]')}, end_date={self.end_date.astype('M8[D]')})"
+        return f"Nav_metric(name={self.name}, freq={self.freq} begin_date={self.begin_date.astype('M8[D]')}, end_date={self.end_date.astype('M8[D]')}, as_of={self.as_of})"
 
     def format_nav(self, threshold: float = 0.9):
         """
@@ -163,6 +196,8 @@ class NavMetric:
                         interval_sharpe=interval_metric["夏普比率"],
                         interval_karma=interval_metric["卡玛比率"],
                     )
+            # 无论算没算出来, 都盖上 as_of, 避免下游拿到 NaN 时不知道截止到哪天
+            interval_item = interval_item._replace(as_of=self.as_of)
             interval_return_list.append(interval_item)
         return interval_return_list
 
@@ -214,20 +249,30 @@ class NavMetric:
 
 
 if __name__ == "__main__":
-    nav_data_path = Path(r"data\SAHC74_合骥睿源2000增强1号.csv")
-    nav_df = pd.read_csv(nav_data_path)
-    nav_df["日期"] = pd.to_datetime(nav_df["日期"])
-
-    metric = NavMetric(
-        name=nav_data_path.stem,
-        nav=nav_df["累计净值"].to_numpy(dtype=np.float64),
-        date=nav_df["日期"].to_numpy(dtype="datetime64[D]"),
+    # 自包含示例: 不依赖任何外部 CSV (data/ 目录不入库).
+    # 用固定种子的随机游走造一条日频净值, 并在 2022 年下半年压出一段回撤,
+    # 这样指标看起来像真的 (固定种子 -> 输出可复现).
+    trading_date, _ = generate_trading_date(
+        np.datetime64("2021-01-04"), np.datetime64("2025-11-21")
     )
+    rng = np.random.default_rng(7)
+    daily_return = rng.normal(0.0004, 0.009, trading_date.size)
+    drawdown_window = (trading_date >= np.datetime64("2022-06-01")) & (
+        trading_date < np.datetime64("2022-11-01")
+    )
+    daily_return[drawdown_window] -= 0.0025
+    nav = 1.0 * np.cumprod(1 + daily_return)
+
+    metric = NavMetric(name="demo", nav=nav, date=trading_date)
     print(metric)
+    print(f"日历核对边界: {metric.trading_calendar_coverage.describe()}\n")
+
     base_interval = NavMetric.generate_intervals(
-        last_week_day=np.datetime64("2025-11-28"),
+        last_week_day=np.datetime64("2025-11-14"),
         last_day=np.datetime64("2025-11-21"),
     )
-    base_interval = metric.calculate_interval_return(base_interval)
-    for interval in base_interval:
+    for interval in metric.calculate_interval_return(base_interval):
         print(interval)
+    print("\n最深的几段回撤:")
+    _, table = metric.drawdown_info()
+    print(table.nsmallest(3, "max_drawdown").to_string(index=False))

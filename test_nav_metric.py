@@ -143,7 +143,7 @@ class TestGenerateTradingDate:
         assert (weekdays < 5).all()
 
     def test_begin_before_2015_raises(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             generate_trading_date(
                 np.datetime64("2014-12-31"), np.datetime64("2015-01-10")
             )
@@ -363,7 +363,7 @@ class TestGenerateTradingDate:
         assert (weekdays < 5).all()
 
     def test_begin_before_2015_raises(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             generate_trading_date(np.datetime64("2014-12-31"), np.datetime64("2015-01-10"))
 
 

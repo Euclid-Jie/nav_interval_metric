@@ -1,0 +1,107 @@
+name: Update holiday calendar
+
+# 用中证指数官网的日行情反查"工作日里的休市日", 自动补录/核对
+# Chinese_special_holiday.txt, 并推进文件头的 verified / coverage.
+#
+# 为什么放在这里而不是本地脚本:
+#   * 不需要数据库凭据 (www.csindex.com.cn 是公开接口, runner 有公网即可)
+#   * 节假日表是 5 个子仓共用的基础设施, 让"漏录"在行情到达的当天就被修好,
+#     而不是等某天某个人发现周锚点偏了
+#
+# 关于 GITHUB_TOKEN: 用它推的提交**不会**触发其他 workflow (防递归),
+# 所以这里显式 call deploy-holiday.yml, 而不是指望 push 事件级联。
+
+on:
+  schedule:
+    # 每天 01:10 UTC = 09:10 CST。交易日行情 T+1 才齐, 这个时间足够。
+    - cron: "10 1 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只打印差异, 不提交"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-holiday
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          # 必须是 true (默认): 后面的 git push 要靠 checkout 留在 remote 里的 token
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip numpy pandas pytest requests
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Diff against CSI quotes
+        id: sync
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python scripts/update_calendar.py
+            echo "mode=dry-run" >> "$GITHUB_OUTPUT"
+          else
+            python scripts/update_calendar.py --write
+            echo "mode=write" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push if the calendar moved
+        id: commit
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          if git diff --quiet -- Chinese_special_holiday.txt; then
+            echo "日历无变化, 不提交"
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Chinese_special_holiday.txt
+
+          # 提交信息里带上增删的日期, 方便事后回看
+          changes="$(git diff --cached -U0 -- Chinese_special_holiday.txt \
+                     | grep -E '^[+-][0-9]{4}-[0-9]{2}-[0-9]{2}' || true)"
+          {
+            echo "chore(calendar): 自动核对节假日表"
+            echo
+            echo "来源: www.csindex.com.cn 000905 日行情 (见文件头 # source)"
+            echo
+            echo '```'
+            echo "${changes}"
+            echo '```'
+          } > /tmp/commit-msg
+          git commit -F /tmp/commit-msg
+
+          # 远端可能在本 job 运行期间前进过
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    uses: ./.github/workflows/deploy-holiday.yml
+    secrets: inherit

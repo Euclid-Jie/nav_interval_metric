@@ -6,6 +6,9 @@ on:
       - master
     paths:
       - Chinese_special_holiday.txt
+  # 由 update-holiday.yml 显式调用: 用 GITHUB_TOKEN 推的提交不会触发 push 事件,
+  # 所以自动更新那条链路必须直接 call 本 workflow, 不能指望事件级联。
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -16,7 +19,70 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate holiday calendar
+        run: |
+          python3 - <<'PY'
+          import re
+          from datetime import date
+          from pathlib import Path
+
+          path = Path("Chinese_special_holiday.txt")
+          text = path.read_text(encoding="utf-8-sig")
+
+          coverage = verified = None
+          dates = []
+          for number, raw in enumerate(text.splitlines(), 1):
+              line = raw.strip()
+              if not line:
+                  continue
+              if line.startswith("#"):
+                  body = line.lstrip("#").strip()
+                  if match := re.match(
+                      r"^coverage:\s*(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2})\b", body
+                  ):
+                      coverage = match.groups()
+                  elif match := re.match(r"^verified:\s*(\d{4}-\d{2}-\d{2})\b", body):
+                      verified = match.group(1)
+                  continue
+              if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", line):
+                  raise SystemExit(f"line {number}: invalid holiday date {line!r}")
+              day = date.fromisoformat(line)
+              if day.weekday() >= 5:
+                  raise SystemExit(f"line {number}: {line} is a weekend, weekends are excluded by freq=B")
+              dates.append(line)
+
+          if not dates:
+              raise SystemExit("holiday file is empty")
+          if len(dates) != len(set(dates)):
+              raise SystemExit("holiday file contains duplicate dates")
+          if coverage is None:
+              raise SystemExit("missing '# coverage: YYYY-MM-DD..YYYY-MM-DD' header")
+          if verified is None:
+              raise SystemExit("missing '# verified: YYYY-MM-DD' header")
+          if verified < coverage[0] or verified > coverage[1]:
+              raise SystemExit(f"verified {verified} outside coverage {coverage[0]}..{coverage[1]}")
+          if max(dates) > coverage[1]:
+              raise SystemExit(f"holiday {max(dates)} beyond declared coverage {coverage[1]}")
+          if int(max(dates)[:4]) < int(coverage[1][:4]):
+              raise SystemExit(
+                  f"coverage claims up to {coverage[1]} but the last holiday is {max(dates)}; "
+                  "either the file is incomplete or coverage should be lowered"
+              )
+          if dates != sorted(dates):
+              raise SystemExit("holiday file must be sorted ascending")
+          print(f"validated {len(dates)} unique holiday dates, coverage {coverage[0]}..{coverage[1]}, verified {verified}")
+          PY
+
   deploy:
+    needs: validate
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -24,29 +90,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
         with:
           persist-credentials: false
-
-      - name: Validate holiday dates
-        run: |
-          python3 - <<'PY'
-          from datetime import date
-          from pathlib import Path
-          import re
-
-          dates = []
-          for line_number, line in enumerate(Path("Chinese_special_holiday.txt").read_text(encoding="utf-8-sig").splitlines(), 1):
-              if not line:
-                  continue
-              if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", line):
-                  raise SystemExit(f"invalid holiday date on line {line_number}")
-              date.fromisoformat(line)
-              dates.append(line)
-
-          if not dates:
-              raise SystemExit("holiday file is empty")
-          if len(dates) != len(set(dates)):
-              raise SystemExit("holiday file contains duplicate dates")
-          print(f"validated {len(dates)} unique holiday dates")
-          PY
 
       - name: Deploy to Zeus
         env:
@@ -56,8 +99,16 @@ jobs:
           ZEUS_SSH_PRIVATE_KEY: ${{ secrets.ZEUS_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+
+          # Zeus 上的 pvt-update-holiday 逐行做 re.fullmatch(Y-M-D), 不接受注释行。
+          # 仓库里的文件带 # 头部 (coverage/verified 元数据), 所以传输前必须只发日期行。
+          # 别改成直接 < Chinese_special_holiday.txt, 会让部署任务变红。
+          dates_only="$(mktemp)"
           install -m 0700 -d "$HOME/.ssh"
-          trap 'rm -f "$HOME/.ssh/zeus_holiday" "$HOME/.ssh/known_hosts"' EXIT
+          trap 'rm -f "$dates_only" "$HOME/.ssh/zeus_holiday" "$HOME/.ssh/known_hosts"' EXIT
+          grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' Chinese_special_holiday.txt | tr -d '\r' > "$dates_only"
+          test -s "$dates_only"
+
           printf '%s\n' "$ZEUS_SSH_PRIVATE_KEY" > "$HOME/.ssh/zeus_holiday"
           printf '%s\n' "$ZEUS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 0600 "$HOME/.ssh/zeus_holiday" "$HOME/.ssh/known_hosts"
@@ -68,4 +119,4 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=10 \
             "$ZEUS_DEPLOY_USER@$ZEUS_HOST" pvt-update-holiday \
-            < Chinese_special_holiday.txt
+            < "$dates_only"
