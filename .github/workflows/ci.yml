@@ -11,7 +11,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # 显式钉版本, 不用 ubuntu-latest: 后者已经升到 26.04,
+    # 而 CPython 3.9 已 EOL, actions/python-versions 没有 26.04 的 3.9 预编译包。
+    # 等 24.04 退役时, 把本文件和 README 的 Python 下界一起提到 3.10+。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

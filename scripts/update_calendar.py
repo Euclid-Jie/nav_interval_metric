@@ -520,8 +520,10 @@ def _per_year_table(dates: Iterable[str]) -> None:
     dates = list(dates)
     if not dates:
         return
-    counts = pd.Series(1, index=pd.to_datetime(dates)).resample("YE").size()
-    print("\n逐年休市日: " + ", ".join(f"{ts.year}={int(n)}" for ts, n in counts.items()))
+    # 不用 resample("YE"): 那个别名 pandas 2.2 才有, 而 pandas 2.1 是最后一个
+    # 支持 Python 3.9 的版本, 父仓也可能还在旧 pandas 上。
+    counts = pd.Series(pd.to_datetime(dates).year).value_counts().sort_index()
+    print("\n逐年休市日: " + ", ".join(f"{year}={int(n)}" for year, n in counts.items()))
 
 
 def _write(

@@ -64,27 +64,33 @@ def everything():
 # ------------------------------------------------------------------ 历史快照
 
 
+def _year_counts(dates: np.ndarray) -> dict[int, int]:
+    """逐年计数.
+
+    故意不用 ``resample("YE")``: 那个别名 pandas 2.2 才有, 而 pandas 2.1 是最后
+    一个支持 Python 3.9 的版本 (实测 ``resample("YE")`` -> Invalid frequency),
+    父仓也可能还在旧 pandas 上。
+    """
+    counts = pd.Series(pd.to_datetime(dates).year).value_counts().sort_index()
+    return {int(year): int(n) for year, n in counts.items()}
+
+
 def test_trading_days_per_year(calendar):
     trading, _ = calendar
-    counts = pd.Series(1, index=pd.to_datetime(trading)).resample("YE").size()
-    actual = {ts.year: int(n) for ts, n in counts.items()}
-    assert actual == TRADING_DAYS_PER_YEAR
+    assert _year_counts(trading) == TRADING_DAYS_PER_YEAR
 
 
 def test_weekly_anchors_per_year(calendar):
     _, weekly = calendar
-    counts = pd.Series(1, index=pd.to_datetime(weekly)).resample("YE").size()
-    actual = {ts.year: int(n) for ts, n in counts.items()}
-    assert actual == WEEKLY_ANCHORS_PER_YEAR
+    assert _year_counts(weekly) == WEEKLY_ANCHORS_PER_YEAR
 
 
 def test_future_years_look_sane(everything):
     """还没走完的年份不做精确断言, 但每年 235~250 天必须成立."""
     trading, _ = everything
-    counts = pd.Series(1, index=pd.to_datetime(trading)).resample("YE").size()
-    for ts, count in counts.items():
-        if ts.year > LAST_CLOSED_YEAR:
-            assert 235 <= count <= 250, f"{ts.year} 只有 {count} 个交易日, 日历可能坏了"
+    for year, count in _year_counts(trading).items():
+        if year > LAST_CLOSED_YEAR:
+            assert 235 <= count <= 250, f"{year} 只有 {count} 个交易日, 日历可能坏了"
 
 
 # ------------------------------------------------------------------ 结构性约束
