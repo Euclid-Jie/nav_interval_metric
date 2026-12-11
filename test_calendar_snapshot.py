@@ -213,6 +213,146 @@ def test_no_warning_inside_coverage():
     assert not [w for w in caught if issubclass(w.category, UserWarning)]
 
 
+# ------------------------------------------------------------------ 随机访问视图
+
+
+@pytest.fixture(scope="module")
+def cal():
+    return utils.TradingCalendar()
+
+
+def test_calendar_matches_generate_trading_date(cal):
+    """新对象不能改旧语义: 同一区间的数组必须逐元素相同."""
+    days, weekly = utils.generate_trading_date(cal.begin, cal.end)
+    assert np.array_equal(cal.days, days)
+    assert np.array_equal(cal.weekly, weekly)
+    assert len(cal) == days.size
+
+
+def test_default_range_is_whole_coverage(cal):
+    assert cal.begin == utils.CALENDAR_FLOOR
+    assert cal.end == utils.get_calendar_coverage().end
+    assert cal.first == cal.days[0] and cal.last == cal.days[-1]
+
+
+def test_is_trading_agrees_with_membership(cal):
+    for day in cal.days[:50]:
+        assert cal.is_trading(day)
+        assert day in cal
+    # 周末与已知休市日
+    assert not cal.is_trading(np.datetime64("2026-12-12"))  # 周六
+    assert not cal.is_trading(np.datetime64("2027-01-01"))  # 元旦
+    assert not cal.is_trading(np.datetime64("2027-02-10"))  # 春节
+
+
+def test_next_and_prev_are_inverse(cal):
+    for day in cal.days[100:300]:
+        following = cal.next(day)
+        assert following > day
+        assert cal.prev(following) == day
+
+
+def test_next_prev_edges(cal):
+    assert cal.next(cal.last) is None, "超出构造区间就该返回 None, 不能跨越区间猜"
+    assert cal.prev(cal.first) is None
+    assert cal.next(np.datetime64("2026-12-31")) == np.datetime64("2027-01-04")
+    assert cal.prev(np.datetime64("2027-01-04")) == np.datetime64("2026-12-31")
+
+
+def test_inclusive_flags(cal):
+    thursday = np.datetime64("2026-12-31")
+    assert cal.next(thursday) == np.datetime64("2027-01-04")
+    assert cal.next(thursday, inclusive=True) == thursday
+    assert cal.prev(thursday) == np.datetime64("2026-12-30")
+    assert cal.prev(thursday, inclusive=True) == thursday
+    # 非交易日时 inclusive 退化成普通语义
+    holiday = np.datetime64("2027-01-01")
+    assert cal.next(holiday, inclusive=True) == np.datetime64("2027-01-04")
+    assert cal.prev(holiday, inclusive=True) == np.datetime64("2026-12-31")
+
+
+def test_week_keys_match_pandas_period_index(cal):
+    """周四法算出来的周分组, 必须和 ``PeriodIndex(freq="W")`` 完全一致.
+
+    这里比的是「不同周 → 升序排名」的映射, 等价于逐日全量交叉验证。
+    """
+    keys = utils._iso_week_keys(cal.days)
+    assert (np.diff(keys) >= 0).all(), "同一周内键相同, 且整体单调不减"
+    _, got = np.unique(keys, return_inverse=True)
+    periods = pd.PeriodIndex(pd.to_datetime(cal.days), freq="W")
+    _, expected = np.unique(periods.asi8, return_inverse=True)
+    assert np.array_equal(got, expected)
+
+
+def test_week_days_matches_period_grouping(cal):
+    """``week_days`` 拿到的必须正是该 ISO 周的全部交易日."""
+    grouped = pd.Series(cal.days).groupby(
+        pd.PeriodIndex(pd.to_datetime(cal.days), freq="W")
+    )
+    for _, days in grouped:
+        expected = days.to_numpy(dtype="M8[D]")
+        assert np.array_equal(cal.week_days(expected[0]), expected)
+
+
+def test_week_spanning_new_year(cal):
+    """跨年那一周 (2026-12-28..2027-01-03) 不能被年界切断."""
+    days = cal.week_days(np.datetime64("2026-12-31"))
+    assert [str(x) for x in days] == [
+        "2026-12-28",
+        "2026-12-29",
+        "2026-12-30",
+        "2026-12-31",
+    ]
+
+
+def test_whole_holiday_week_is_empty(cal):
+    """2027 春节 2/8~2/12 整周休市 -> 空数组, 不能跳到隔壁周."""
+    assert cal.week_days(np.datetime64("2027-02-10")).size == 0
+    assert cal.nth_in_week(np.datetime64("2027-02-10"), 1) is None
+
+
+def test_nth_in_week(cal):
+    """开放日规则「每周第二个交易日」直接用它."""
+    wednesday = np.datetime64("2026-03-04")
+    assert cal.nth_in_week(wednesday, 1) == np.datetime64("2026-03-02")
+    assert cal.nth_in_week(wednesday, 2) == np.datetime64("2026-03-03")
+    assert cal.nth_in_week(wednesday, -1) == np.datetime64("2026-03-06")
+
+
+def test_nth_in_week_out_of_range(cal):
+    wednesday = np.datetime64("2026-03-04")
+    assert cal.nth_in_week(wednesday, 6) is None
+    assert cal.nth_in_week(wednesday, -6) is None
+    assert cal.nth_in_week(wednesday, 0) is None, "0 没有意义, 返回 None 而不是静默当 1"
+
+
+def test_tentative_follows_coverage(cal):
+    coverage = utils.get_calendar_coverage()
+    assert not cal.is_tentative(coverage.end)
+    assert cal.is_tentative(coverage.end + np.timedelta64(1, "D"))
+    assert cal.is_tentative(np.datetime64("2014-06-02")), "早于覆盖起点也不可信"
+
+
+def test_between_and_count(cal):
+    days = cal.between(np.datetime64("2027-01-01"), np.datetime64("2027-12-31"))
+    assert days.size == cal.count(np.datetime64("2027-01-01"), np.datetime64("2027-12-31"))
+    assert days.size == 243, "261 个工作日 − 18 个休市日"
+    assert days[0] == np.datetime64("2027-01-04")
+    assert cal.count(np.datetime64("2027-02-08"), np.datetime64("2027-02-12")) == 0
+
+
+def test_calendar_arrays_are_readonly(cal):
+    """日历是缓存的, 可写视图会让下游互相污染."""
+    assert not cal.days.flags.writeable
+    assert not cal.weekly.flags.writeable
+    assert not cal.week_days(cal.first).flags.writeable
+    assert not cal.between(cal.first, cal.end).flags.writeable
+
+
+def test_calendar_empty_week_keys():
+    assert utils._iso_week_keys(np.array([], dtype="M8[D]")).size == 0
+
+
 def test_custom_calendar_path_is_honoured(tmp_path, monkeypatch):
     """父仓想换一份日历 (比如港股) 时, 环境变量是唯一入口."""
     custom = tmp_path / "cal.txt"

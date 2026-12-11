@@ -16,9 +16,11 @@ nav_interval_metric/
 ├─ utils.py                       # 交易日历、曲线分析、回撤工具
 ├─ Chinese_special_holiday.txt    # 节假日表（交易日历的数据源）
 ├─ scripts/update_calendar.py     # 用真实指数行情反查/补录节假日表
+├─ scripts/sync_official_holidays.py  # 用官方公告预置下一年 + 覆盖期体检
 ├─ test_nav_metric.py             # 指标计算测试
 ├─ test_calendar_snapshot.py      # 交易日历快照测试（历史事实金标准）
-└─ test_update_calendar.py        # 更新脚本的纯逻辑测试
+├─ test_update_calendar.py        # 更新脚本的纯逻辑测试
+└─ test_sync_official_holidays.py  # 公告解析 / 合并 / 覆盖体检测试
 ```
 
 ## 环境依赖
@@ -51,6 +53,21 @@ python -m pip install -U pytest requests      # 想跑测试 / 用中证数据�
   节假日悄悄当成交易日、把周/月锚点整体搞偏。
 - **`verified` 只是事实记录**，由 `scripts/update_calendar.py` 用真实指数行情反查得出，
   不触发告警（行情天然滞后于国务院公告，拿它告警只会变成噪音）。
+
+### 在代码里怎么问
+
+```python
+import numpy as np
+from utils import TradingCalendar   # 父仓用 submodule 时：from nav_interval_metric.utils import ...
+
+cal = TradingCalendar()                       # 缺省 = 全量覆盖区间
+cal.is_trading(np.datetime64("2027-01-01"))   # False（元旦）
+cal.next(np.datetime64("2026-12-31"))         # 2027-01-04
+cal.prev(np.datetime64("2027-01-04"))         # 2026-12-31
+cal.nth_in_week(np.datetime64("2026-03-04"), 2)   # 2026-03-03 —— 本周第二个交易日
+cal.week_days(np.datetime64("2027-02-10"))    # 春节整周休市 -> 空数组
+cal.is_tentative(np.datetime64("2028-01-03")) # True，已超出 coverage
+```
 
 ### 自动核对 / 补录
 
@@ -86,7 +103,12 @@ python scripts/update_calendar.py --check
 ### 为什么这一步在 CI 里
 
 节假日表被多个父仓共用，谁都不该为它单独跑脚本。`.github/workflows/update-holiday.yml`
-每天（北京时间 09:10）拉一次中证行情核对：
+每天（北京时间 09:10）跑**两条互补的链路**：
+
+| 链路 | 方向 | 数据源 | 动哪一行 |
+|---|---|---|---|
+| `update_calendar.py` | 往回看 | csindex 000905 日行情 | `verified`（+补录漏掉的休市日） |
+| `sync_official_holidays.py` | 往前看 | 上交所《年度休市安排》 | `coverage`（+预置下一年休市日） |
 
 - 日历没变 → 什么都不做（所以不会每天产生提交）
 - 发现有漏录的休市日 → 自动补录、跑测试、提交并推送，然后触发
@@ -101,12 +123,51 @@ python scripts/update_calendar.py --check
 
 ### 新一年的假期怎么办
 
-不需要任何手工操作：新年第一个交易日之后，中证行情就会显示"这些工作日没有交易"，
-上面那条链路第二天自动把缺的假日补进表里。
+**行情只能核对已经发生过的日子**：新年一开始，中证行情当然还没有，所以「
+`update_calendar.py` 会自动补录」这件事对**未来**完全不成立。如果不管，`coverage`
+一到年底，所有父仓推算未来锚点时就会整套变成 tentative（`open_calendar_web` 里表现为
+产品开放日全部打上"待定"）。
 
-唯一需要人工介入的场景是**想在行情到达之前就预置下一年假期**（比如 12 月就要算明年
-年末的锚点）：这时把文件头的 `coverage` 终点挪到下一年年底即可。脚本只会把
-`coverage` 往前推，不会后退。
+所以有第二条链路 `scripts/sync_official_holidays.py`，它走**正向预置**：
+
+```
+休市日 ⊇ (官方公布的放假区间 ∩ 工作日)
+```
+
+```powershell
+# 只体检（不联网）：coverage 离今天不足 60 天就退出码 1
+python scripts/sync_official_holidays.py --check-coverage
+
+# 预置下一年（目标年份缺省 = coverage 终点的下一年）
+python scripts/sync_official_holidays.py            # 只看差异
+python scripts/sync_official_holidays.py --write    # 写回
+
+# 国务院通知发布更早，但没有固定地址，所以得手动指页面
+python scripts/sync_official_holidays.py \
+  --notice-url https://www.gov.cn/zhengce/content/202611/content_7085101.htm --write
+```
+
+两个数据源，按「谁先发布用谁」排序：
+
+| 源 | 发布节奏 | 语义 | 说明 |
+|---|---|---|---|
+| `sse` 上交所《年度休市安排》 | 每年 12 月下旬 | **市场休市**（终值） | 页面地址固定，CI 用它，无需人工 |
+| `statecouncil` 国务院办公厅通知 | 每年 11 月上旬 | 放假安排（**下界**） | 早一个多月，但地址不固定，需 `--notice-url` |
+
+为什么国务院源只能当下界：**「放假」不等于「休市」**。已知反例是 2024 年除夕
+（2024-02-09）—— 国务院只写"鼓励弹性休假"，沪深交易所却实际休市了。所以
+`sync_official_holidays.py` 只做**增**（add-only）：表里已有、公告没提的日子一律保留，
+只把它们列出来供人核对。
+
+> 2024-02-09（除夕）这个"公告没有、行情确认有"的先例由
+> `test_sync_official_holidays.py` 钉住，改合并逻辑时会立刻变红。
+
+写盘时 `verified` 和 `source` **一概不动** —— 那两行归 `update_calendar.py` 管。两个脚本
+都只把 `coverage` 往前推（`max`），所以在同一次 CI 里连续跑不会互相拆台。
+
+解析结果先过一道合理性闸门（7 个节日条目齐不齐、工作日休市日是否落在 14~25 天、
+春节是否有 ≥3 个工作日休假），不过关就**拒绝写盘**并退出码 3 —— 把可疑数据声明成
+`coverage` 事实，比不更新危险得多。
 
 ## 作为 Submodule 集成
 
@@ -202,6 +263,18 @@ python nav_metric.py
   - `end_date=None` 表示**调用当天**（不是 import 时刻）
   - 超出节假日表 `coverage` 时告警；`strict=True` 抛 `CalendarCoverageError`
   - 首/末周可能是"截至 `end_date` 的当周最后交易日"
+- `class TradingCalendar(begin=None, end=None, *, strict=False)` —— **随机访问视图**
+  - 构造即快照：缺省区间是 `CALENDAR_FLOOR..coverage.end`；数组仍是缓存只读的
+  - `is_trading(d)` / `next(d, inclusive=False)` / `prev(d, inclusive=False)` —— 都是二分，O(log n)
+  - `week_days(d)` —— `d` 所在 ISO 周（周一~周日）的全部交易日；整周休市时返回**空数组**
+  - `nth_in_week(d, n)` —— 「每周第 n 个交易日」，`n` 为负则从周末倒着数
+  - `is_tentative(d)` —— `d` 是否超出 `coverage`（下游据此打"待定"标记）
+  - `between(begin, end)` / `count(begin, end)` / `days` / `weekly` / `first` / `last`
+  - 超出构造区间的查询返回 `None`，不会静默跑到别处去
+
+  > 父仓**不要再自己在外面包一层**。`generate_trading_date` 是「区间 → 数组」的接口，
+  > 而开放日/估值日推算真正要问的是「这天开不开市」「本周第几个交易日」。
+  > 以前每个父仓都得重写一遍这层，且 `tentative` 的语义两边各写一份。
 - `get_calendar_coverage() -> CalendarCoverage`
   - 字段 `begin / end / verified / path / declared`，以及 `covers(date)`、`difference(date)`、`describe()`
 - `calendar_path()` / `clear_calendar_cache()`

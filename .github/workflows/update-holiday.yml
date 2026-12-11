@@ -1,7 +1,10 @@
 name: Update holiday calendar
 
-# 用中证指数官网的日行情反查"工作日里的休市日", 自动补录/核对
-# Chinese_special_holiday.txt, 并推进文件头的 verified / coverage.
+# 两条链路, 一条往回看 (核对历史)、一条往前看 (预置未来):
+#   1. 用中证指数官网的日行情反查"工作日里的休市日", 自动补录/核对
+#      Chinese_special_holiday.txt, 并推进文件头的 verified —— 只认已经发生过的行情
+#   2. 用上交所《年度休市安排》把**下一年**提前预置进去, 并推进 coverage ——
+#      否则行情还没到的那一年会被当成"全是交易日"
 #
 # 为什么放在这里而不是本地脚本:
 #   * 不需要数据库凭据 (www.csindex.com.cn 是公开接口, runner 有公网即可)
@@ -66,6 +69,22 @@ jobs:
             echo "mode=write" >> "$GITHUB_OUTPUT"
           fi
 
+      # 行情只能核对「已经发生过」的休市日, 明年的一定还没有行情。
+      # 这一步用官方公告把下一年提前预置进去, 否则 coverage 一到年底,
+      # 所有父仓推算未来锚点时都会静默变成 tentative。
+      #
+      # 只调 auto (= 上交所年度休市安排, 地址固定, 每年 12 月下旬换版)。
+      # 国务院通知发布更早 (11 月上旬) 但没有固定地址, 想抢一个月就手动跑:
+      #   python scripts/sync_official_holidays.py --notice-url <gov.cn 页面> --write
+      - name: Preload next year from the official notice
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python scripts/sync_official_holidays.py
+          else
+            python scripts/sync_official_holidays.py --write
+          fi
+
       - name: Commit and push if the calendar moved
         id: commit
         if: inputs.dry_run != true
@@ -87,7 +106,8 @@ jobs:
           {
             echo "chore(calendar): 自动核对节假日表"
             echo
-            echo "来源: www.csindex.com.cn 000905 日行情 (见文件头 # source)"
+            echo "来源: www.csindex.com.cn 000905 日行情核对 (见文件头 # source)"
+            echo "      + scripts/sync_official_holidays.py 预置下一年休市安排"
             echo
             echo '```'
             echo "${changes}"
@@ -105,3 +125,27 @@ jobs:
     if: needs.update.outputs.changed == 'true'
     uses: ./.github/workflows/deploy-holiday.yml
     secrets: inherit
+
+  horizon:
+    # 覆盖期体检: 只读、不联网。故意做成独立 job —— 它变红的时候不能让
+    # update 的提交和部署跟着停, 但必须有人看见。
+    #
+    # 阈值 60 天是照国务院的发布节奏定的: 11 月上旬发通知, 而 coverage 通常
+    # 到当年 12-31 为止, 所以从 11 月 1 日起就该天天盯着。
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip numpy pandas
+
+      - name: Check coverage horizon
+        run: python scripts/sync_official_holidays.py --check-coverage

@@ -34,6 +34,7 @@ from numpy.typing import NDArray
 __all__ = [
     "CalendarCoverage",
     "CalendarCoverageError",
+    "TradingCalendar",
     "calendar_path",
     "clear_calendar_cache",
     "get_calendar_coverage",
@@ -281,6 +282,165 @@ def generate_trading_date(
     _warn_coverage(coverage, begin_date, end_date)
 
     return _build_calendar(begin_date, end_date, str(path), mtime)
+
+
+def _iso_week_keys(days: NDArray[np.datetime64]) -> NDArray[np.int64]:
+    """每天的 ISO 周标识: 用"该周周四"的日序号代替.
+
+    为什么是周四: 一个 ISO 周 (周一到周日) 里的四天以下可能落在相邻两年,
+    周四却能唯一确定一个周 —— 这就是 ISO 8601 定周号的依据。
+    为什么不用 ``pd.PeriodIndex(freq="W")``: 这里是热路径 (每次查询都要二分),
+    而整数数组的 ``searchsorted`` 比 Period 对象比较快一个数量级。
+
+    1970-01-01 是周四, 所以 ``(日序号 + 3) % 7`` 是「距本周一的偏移」(周一=0)。
+    """
+    ordinal = days.astype("datetime64[D]").astype("int64")
+    return ordinal - (ordinal + 3) % 7 + 3
+
+
+class TradingCalendar:
+    """交易日历的随机访问视图.
+
+    为什么需要它: :func:`generate_trading_date` 是「区间 → 数组」的接口, 而父仓真正
+    要问的是「这天开不开市」「下个交易日是哪天」「这是本周第几个交易日」。用数组回答
+    这些问题要么 O(n) 线性扫, 要么每次自己重建一份索引 —— 这正是 ``QuantETF``
+    的 ``open_calendar_web/rules.py`` 之前被迫在本地重写一层 ``Calendar`` 的原因。
+
+    构造即**快照**: 内部拿的是 :func:`generate_trading_date` 的缓存只读数组, 而那个
+    缓存按节假日表的 mtime 失效, 所以在长驻进程里重建对象即可拿到最新日历。
+    查询超出构造区间时返回 ``None`` (而不会静默跑到别的区间里去)。
+
+    params:
+        begin: 起始日 (含), 缺省 :data:`CALENDAR_FLOOR`
+        end: 结束日 (含), 缺省节假日表的 ``coverage.end``
+        strict: 超出覆盖范围时抛 :class:`CalendarCoverageError` 而不是 ``warnings.warn``
+
+    >>> cal = TradingCalendar()
+    >>> cal.is_trading(np.datetime64("2027-01-01"))
+    False
+    >>> str(cal.next(np.datetime64("2026-12-31")))
+    '2027-01-04'
+    """
+
+    __slots__ = ("_days", "_weekly", "_keys", "begin", "end", "coverage")
+
+    def __init__(
+        self,
+        begin: Optional[np.datetime64] = None,
+        end: Optional[np.datetime64] = None,
+        *,
+        strict: bool = False,
+    ):
+        coverage = get_calendar_coverage()
+        begin = CALENDAR_FLOOR if begin is None else np.datetime64(begin, "D")
+        end = coverage.end if end is None else np.datetime64(end, "D")
+        days, weekly = generate_trading_date(begin, end, strict=strict)
+        self.coverage = coverage
+        self.begin = begin
+        self.end = end
+        self._days = days
+        self._weekly = weekly
+        self._keys = _iso_week_keys(days)
+
+    # -------------------------------------------------------------- 基本
+
+    def __repr__(self) -> str:
+        return (
+            f"TradingCalendar({self.begin}..{self.end}, {self._days.size} 个交易日, "
+            f"coverage ..{self.coverage.end})"
+        )
+
+    def __len__(self) -> int:
+        return int(self._days.size)
+
+    def __iter__(self):
+        return iter(self._days)
+
+    def __contains__(self, day) -> bool:
+        return self.is_trading(day)
+
+    @property
+    def days(self) -> NDArray[np.datetime64]:
+        """区间内全部交易日 (只读, 升序)."""
+        return self._days
+
+    @property
+    def weekly(self) -> NDArray[np.datetime64]:
+        """区间内每周最后一个交易日 (即区间指标用的周锚点)."""
+        return self._weekly
+
+    @property
+    def last(self) -> Optional[np.datetime64]:
+        return np.datetime64(self._days[-1]) if self._days.size else None
+
+    @property
+    def first(self) -> Optional[np.datetime64]:
+        return np.datetime64(self._days[0]) if self._days.size else None
+
+    # -------------------------------------------------------------- 查询
+
+    def is_trading(self, day) -> bool:
+        """这天是不是交易日. 非交易日 (含周末/休市日/超出区间) 一律 ``False``."""
+        day = np.datetime64(day, "D")
+        index = int(np.searchsorted(self._days, day))
+        return bool(index < self._days.size and self._days[index] == day)
+
+    def next(self, day, *, inclusive: bool = False) -> Optional[np.datetime64]:
+        """下一个交易日; ``inclusive=True`` 时若当天就是交易日则返回当天."""
+        day = np.datetime64(day, "D")
+        index = int(np.searchsorted(self._days, day, "left" if inclusive else "right"))
+        return np.datetime64(self._days[index]) if index < self._days.size else None
+
+    def prev(self, day, *, inclusive: bool = False) -> Optional[np.datetime64]:
+        """上一个交易日; ``inclusive=True`` 时若当天就是交易日则返回当天."""
+        day = np.datetime64(day, "D")
+        index = int(np.searchsorted(self._days, day, "right" if inclusive else "left")) - 1
+        return np.datetime64(self._days[index]) if index >= 0 else None
+
+    def week_days(self, day) -> NDArray[np.datetime64]:
+        """``day`` 所在 ISO 周 (周一~周日) 里的全部交易日.
+
+        整周休市 (比如春节连休) 时返回空数组, 而不是隔壁周的日子。
+        """
+        key = _iso_week_keys(np.asarray([day], dtype="datetime64[D]"))[0]
+        lo = int(np.searchsorted(self._keys, key, "left"))
+        hi = int(np.searchsorted(self._keys, key, "right"))
+        return self._days[lo:hi]
+
+    def nth_in_week(self, day, n: int) -> Optional[np.datetime64]:
+        """``day`` 所在周里的第 ``n`` 个交易日 (1 起算, 负数从周末倒着数).
+
+        「每周第二个交易日」这类开放日规则直接用它, 不用自己取下标:
+
+        >>> cal = TradingCalendar(np.datetime64("2026-01-01"), np.datetime64("2026-12-31"))
+        >>> str(cal.nth_in_week(np.datetime64("2026-03-04"), 2))
+        '2026-03-03'
+        """
+        days = self.week_days(day)
+        if n == 0 or not days.size:
+            return None
+        index = n - 1 if n > 0 else n
+        return np.datetime64(days[index]) if -days.size <= index < days.size else None
+
+    def is_tentative(self, day) -> bool:
+        """这天是否落在节假日表**声明覆盖**之外.
+
+        覆盖内的日子由真实行情核对过; 覆盖外的日子只是"按已知假期推的",
+        下游应据此打上"待定"标记, 而不是当确定值用。
+        """
+        return not self.coverage.covers(np.datetime64(day, "D"))
+
+    def between(self, begin, end) -> NDArray[np.datetime64]:
+        """子区间内的交易日 (只读视图, 不做额外拷贝)."""
+        begin = np.datetime64(begin, "D")
+        end = np.datetime64(end, "D")
+        lo = int(np.searchsorted(self._days, begin, "left"))
+        hi = int(np.searchsorted(self._days, end, "right"))
+        return self._days[lo:hi]
+
+    def count(self, begin, end) -> int:
+        """子区间内的交易日个数."""
+        return int(self.between(begin, end).size)
 
 
 def drawdown_stats(

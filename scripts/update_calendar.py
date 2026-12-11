@@ -526,6 +526,17 @@ def _per_year_table(dates: Iterable[str]) -> None:
     print("\n逐年休市日: " + ", ".join(f"{year}={int(n)}" for year, n in counts.items()))
 
 
+def write_lf(path: Path, text: str) -> None:
+    """按 LF 写盘.
+
+    不能用 ``Path.write_text(..., newline="\\n")``: 那个参数是 Python 3.10 才加的,
+    而本仓声称支持 3.9; 也不能不指定 newline —— Windows 上会把 LF 翻成 CRLF,
+    让 ``git diff`` 整篇变红 (日历表是要人看 diff 的)。
+    """
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
 def _write(
     holidays: Sequence[np.datetime64],
     coverage: utils.CalendarCoverage,
@@ -537,7 +548,7 @@ def _write(
     auto_end = complete_coverage_end(verified)
     coverage_end = max(np.datetime64(coverage.end), auto_end)
     text = render_calendar(holidays, coverage.begin, coverage_end, stored, source)
-    utils.calendar_path().write_text(text, encoding="utf-8", newline="\n")
+    write_lf(utils.calendar_path(), text)
     utils.clear_calendar_cache()
     print(
         f"\n已写入 {utils.calendar_path()}: {len(set(map(str, holidays)))} 条, "
